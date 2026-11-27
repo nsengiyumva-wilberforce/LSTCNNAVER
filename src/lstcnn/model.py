@@ -1,9 +1,11 @@
 """Lightweight Spatio-Temporal CNN (Ding, Tang, Lu, IEEE TAFFC 2025).
 
 Fig. 3:
-  * Spatial 2D CNN on one 64×64 grayscale face (valid 3×3, 16→32→64, max-pool 2).
+  * Spatial 2D CNN on one 64×64 grayscale face (valid 3×3,
+  16→32→64, max-pool 2).
     Flatten 6×6×64 = 2304. Dropout before flatten.
-  * Temporal 1D CNN on one 40-d mean-MFCC vector (valid 5×1, 16→32, max-pool 2).
+  * Temporal 1D CNN on one 40-d mean-MFCC vector (valid 5×1, 16→32,
+  max-pool 2).
     Flatten 7×32 = 224. Dropout before flatten.
   * Concat → dense 16 (RAVDESS/MEAD) or 14 (SAVEE) → dropout → dense C.
   * Dropout rates: MEAD 0.3, RAVDESS 0.4, SAVEE 0.5.
@@ -20,7 +22,8 @@ from lstcnn.constants import fusion_hidden_for, paper_dropout
 
 
 def _keras_xavier_init(module: nn.Module) -> None:
-    """Match Keras glorot_uniform / zero bias (Conv2D, Conv1D, Dense defaults)."""
+    """Match Keras glorot_uniform /
+    zero bias (Conv2D, Conv1D, Dense defaults)."""
     if isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Linear)):
         nn.init.xavier_uniform_(module.weight)
         if module.bias is not None:
@@ -30,7 +33,8 @@ def _keras_xavier_init(module: nn.Module) -> None:
 class ConvActPool2d(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, kernel: int = 3) -> None:
         super().__init__()
-        self.conv = nn.Conv2d(in_ch, out_ch, kernel, stride=1, padding=0, bias=True)
+        self.conv = nn.Conv2d(in_ch, out_ch,
+                              kernel, stride=1, padding=0, bias=True)
         self.act = nn.ReLU(inplace=True)
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
@@ -41,7 +45,8 @@ class ConvActPool2d(nn.Module):
 class ConvActPool1d(nn.Module):
     def __init__(self, in_ch: int, out_ch: int, kernel: int = 5) -> None:
         super().__init__()
-        self.conv = nn.Conv1d(in_ch, out_ch, kernel, stride=1, padding=0, bias=True)
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel,
+                              stride=1, padding=0, bias=True)
         self.act = nn.ReLU(inplace=True)
         self.pool = nn.MaxPool1d(kernel_size=2, stride=2)
 
@@ -50,7 +55,8 @@ class ConvActPool1d(nn.Module):
 
 
 class SpatialCNN2D(nn.Module):
-    """3-layer 2D CNN, Fig. 3 layers 1–8. Input (B, 1, 64, 64) → 2304-d flatten."""
+    """3-layer 2D CNN,
+    Fig. 3 layers 1-8. Input (B, 1, 64, 64) → 2304-d flatten."""
 
     def __init__(
         self,
@@ -88,9 +94,11 @@ class SpatialCNN2D(nn.Module):
         if x.ndim == 5:
             batch, time, channels, height, width = x.shape
             if time != 1:
-                raise ValueError("Fig. 3 takes one face per forward; got a frame stack.")
+                raise ValueError(
+                    "Fig. 3 takes one face per forward; got a frame stack.")
             return x.reshape(batch, time * channels, height, width)
-        raise ValueError(f"Expected 3D/4D/5D visual tensor, got {tuple(x.shape)}")
+        raise ValueError(
+            f"Expected 3D/4D/5D visual tensor, got {tuple(x.shape)}")
 
 
 class AudioCNN1D(nn.Module):
@@ -128,7 +136,9 @@ class AudioCNN1D(nn.Module):
             return x.unsqueeze(1)
         if x.ndim == 3 and x.shape[1] == 1:
             return x
-        raise ValueError(f"Expected (B, 40) or (B, 1, 40) MFCC vector, got {tuple(x.shape)}")
+        raise ValueError(
+            f"Expected (B, 40) or (B, 1, 40) MFCC vector, got {tuple(x.shape)}"
+            )
 
 
 class LightweightSTCNN(nn.Module):
@@ -263,10 +273,18 @@ class BoostedSpatialCNN(nn.Module):
                 nn.ReLU(inplace=True),
             )
 
-        self.stage1 = nn.Sequential(stem(1, 32), ResidualBlock(32), nn.MaxPool2d(2))
-        self.stage2 = nn.Sequential(stem(32, 64), ResidualBlock(64), nn.MaxPool2d(2))
-        self.stage3 = nn.Sequential(stem(64, 128), ResidualBlock(128), nn.MaxPool2d(2))
-        self.stage4 = nn.Sequential(stem(128, 128), ResidualBlock(128), nn.MaxPool2d(2))
+        self.stage1 = nn.Sequential(stem(1, 32),
+                                    ResidualBlock(32),
+                                    nn.MaxPool2d(2))
+        self.stage2 = nn.Sequential(stem(32, 64),
+                                    ResidualBlock(64),
+                                    nn.MaxPool2d(2))
+        self.stage3 = nn.Sequential(stem(64, 128),
+                                    ResidualBlock(128),
+                                    nn.MaxPool2d(2))
+        self.stage4 = nn.Sequential(stem(128, 128),
+                                    ResidualBlock(128),
+                                    nn.MaxPool2d(2))
         self.drop = nn.Dropout(dropout)
         self.head = nn.Flatten()
         with torch.no_grad():
@@ -280,8 +298,25 @@ class BoostedSpatialCNN(nn.Module):
         return self.head(self.drop(x))
 
 
+# STFT similarity
+# def ComputeSimilarity_temporal_mask(self, spatial, temporal):
+#     att = spatial.transpose(-2, -1) @ temporal
+#     att = self.softmax(att)
+#     output = spatial @ att
+
+#     return output.unsqueeze(0).unsqueeze(0)
+
+
+# def ComputeSimilarity_spatial_mask(self, spatial, temporal):
+#     att = temporal.transpose(-2, -1) @ spatial
+#     att = self.softmax(att)
+#     output = temporal @ att
+#     return output.unsqueeze(0).unsqueeze(0)
+
+
 class GatedFusion(nn.Module):
-    def __init__(self, visual_dim: int, audio_dim: int, hidden: int, num_classes: int, dropout: float) -> None:
+    def __init__(self, visual_dim: int, audio_dim: int, hidden: int,
+                 num_classes: int, dropout: float) -> None:
         super().__init__()
         self.v_proj = nn.Linear(visual_dim, hidden)
         self.a_proj = nn.Linear(audio_dim, hidden)
@@ -298,9 +333,11 @@ class GatedFusion(nn.Module):
             nn.Linear(hidden, num_classes),
         )
 
-    def forward(self, visual: torch.Tensor, audio: torch.Tensor) -> torch.Tensor:
+    def forward(self, visual: torch.Tensor,
+                audio: torch.Tensor) -> torch.Tensor:
         gate = self.gate(torch.cat([visual, audio], dim=1))
-        fused = self.norm(gate * self.v_proj(visual) + (1.0 - gate) * self.a_proj(audio))
+        fused = self.norm(
+            gate * self.v_proj(visual) + (1.0 - gate) * self.a_proj(audio))
         return self.head(fused)
 
 
@@ -371,7 +408,8 @@ def apply_dataset_hparams(cfg: dict) -> dict:
     n_cls = cfg["model"]["num_classes"]
     if bool(cfg["model"].get("boost", False)):
         cfg["model"]["dropout"] = float(cfg["model"].get("boost_dropout", 0.3))
-        cfg["model"]["fusion_hidden"] = int(cfg["model"].get("boost_fusion", 64))
+        cfg["model"]["fusion_hidden"] = int(cfg["model"].get("boost_fusion",
+                                                             64))
         return cfg
     cfg["model"]["dropout"] = paper_dropout(name)
     cfg["model"]["fusion_hidden"] = fusion_hidden_for(name, n_cls)
@@ -399,7 +437,8 @@ def build_model(cfg: dict) -> LightweightSTCNN | BoostedSTCNN:
         audio_kernel=model_cfg["audio_kernel"],
         n_mfcc=data_cfg["n_mfcc"],
         dropout=model_cfg["dropout"],
-        fusion_hidden=model_cfg.get("fusion_hidden") or fusion_hidden_for(data_cfg["dataset"], model_cfg["num_classes"]),
+        fusion_hidden=model_cfg.get("fusion_hidden") or fusion_hidden_for(
+            data_cfg["dataset"], model_cfg["num_classes"]),
         image_size=data_cfg["image_size"],
     )
 

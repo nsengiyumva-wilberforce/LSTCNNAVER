@@ -29,14 +29,14 @@ data:
   hop_length: 512
   detect_face: true
   face_margin: 0.0                  # Haar box only (paper training)
-  align_face: false                 # paper trains Haar crops; dlib-68 is supp occlusion/IG only
+  align_face: true                 # paper trains Haar crops; dlib-68 is supp occlusion/IG only
   speech_only: true
   trim_silence: true                # RAVDESS ~1s head/tail holds; all six windows are speech
   trim_top_db: 30
   time_stretch: 0.8                 # RAVDESS: train-only, full trimmed clip, then six windows
   face_noise_var: 0.01              # RAVDESS: GaussianNoise stddev (train only, resampled)
   face_aug: true                    # train-only horizontal flip + mild brightness
-  mfcc_aug: false
+  mfcc_aug: true
   cache_dir: data/cache             # delete this folder after preprocessing changes
 
 train:
@@ -57,7 +57,7 @@ train:
   min_delta: 0.001
   monitor: val_acc                  # keep the most accurate val snapshot
   label_smoothing: 0.0
-  mixup: 0.0
+  mixup: 1.0
   ema: 0.0
   tta: true                         # average logits of face and horizontal flip
   class_weight: false
