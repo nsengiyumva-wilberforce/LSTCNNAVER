@@ -32,32 +32,10 @@ NUM_FRAMES = 8
 # one scaled-dot-product attention call.
 VISION_FRAME_CHUNK = 4
 dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
-
-processor = PeAudioVideoProcessor.from_pretrained(MODEL_ID)
-processor.video_processor.do_sample_frames = True
-processor.video_processor.num_frames = NUM_FRAMES
-
-config = PeAudioVideoConfig.from_pretrained(MODEL_ID)
-# This transformers build instantiates the timm head from `num_labels`, which
-# falls back to 2. The checkpoint stores the real width as `num_classes` (1024),
-# so the video projection was being reinitialized and discarded.
-vision_config = config.audio_video_config.video_config.vision_config
-pretrained_width = getattr(vision_config, "num_classes", None)
-if pretrained_width is None and getattr(vision_config, "label_names", None):
-    pretrained_width = len(vision_config.label_names)
-if pretrained_width and vision_config.num_labels != int(pretrained_width):
-    print(
-        f"Fixing vision head width: num_labels {vision_config.num_labels} -> {int(pretrained_width)}"
-    )
-    vision_config.num_labels = int(pretrained_width)
-
-model = PeAudioVideoModel.from_pretrained(
-    MODEL_ID,
-    config=config,
-    dtype=dtype,
-)
-model = model.to(device)
-model.eval()
+# Gitignored by *.pt and outputs/. Later runs reload this instead of encoding again.
+EMBEDDING_CACHE = Path("outputs/ravdess_pe_av_small_8frames.pt")
+processor = None
+model = None
 
 
 def _embed_video_frames_in_chunks(self, pixel_values_videos, padding_mask=None):
@@ -82,10 +60,35 @@ def _embed_video_frames_in_chunks(self, pixel_values_videos, padding_mask=None):
 # Weights are tied, but each tower has its own module, so patch the class.
 PeVideoEncoderEmbedder.forward = _embed_video_frames_in_chunks
 
-head = model.video_model.video_encoder.embedder.vision_model.timm_model.head
-proj = model.video_model.video_encoder.embedder.proj
-print(f"Vision head {tuple(head.weight.shape)}, video proj {tuple(proj.weight.shape)}")
-print("PE-AV model loaded successfully.")
+
+def load_pe_encoder():
+    """Load PE only when the embedding cache is missing."""
+    global processor, model
+    processor = PeAudioVideoProcessor.from_pretrained(MODEL_ID)
+    processor.video_processor.do_sample_frames = True
+    processor.video_processor.num_frames = NUM_FRAMES
+
+    config = PeAudioVideoConfig.from_pretrained(MODEL_ID)
+    # This transformers build instantiates the timm head from `num_labels`, which
+    # falls back to 2. The checkpoint stores the real width as `num_classes` (1024),
+    # so the video projection was being reinitialized and discarded.
+    vision_config = config.audio_video_config.video_config.vision_config
+    pretrained_width = getattr(vision_config, "num_classes", None)
+    if pretrained_width is None and getattr(vision_config, "label_names", None):
+        pretrained_width = len(vision_config.label_names)
+    if pretrained_width and vision_config.num_labels != int(pretrained_width):
+        print(
+            f"Fixing vision head width: num_labels {vision_config.num_labels} -> {int(pretrained_width)}"
+        )
+        vision_config.num_labels = int(pretrained_width)
+
+    model = PeAudioVideoModel.from_pretrained(MODEL_ID, config=config, dtype=dtype)
+    model = model.to(device)
+    model.eval()
+    head = model.video_model.video_encoder.embedder.vision_model.timm_model.head
+    proj = model.video_model.video_encoder.embedder.proj
+    print(f"Vision head {tuple(head.weight.shape)}, video proj {tuple(proj.weight.shape)}")
+    print("PE-AV model loaded successfully.")
 
 # =========================================================
 # 3. AO-FL ON FROZEN PE EMBEDDINGS
@@ -579,16 +582,52 @@ def speaker_independent_aofl(features):
         print(f"  {name:10s} {mean_f1:.4f}")
 
 
+def embedding_signature(pairs):
+    return {
+        "model_id": MODEL_ID,
+        "num_frames": NUM_FRAMES,
+        "vision_frame_chunk": VISION_FRAME_CHUNK,
+        "utterances": [
+            (item["actor"], item["emotion"], item["video"].name, item["audio"].name)
+            for item in pairs
+        ],
+    }
+
+
+def load_cached_embeddings(pairs):
+    if not EMBEDDING_CACHE.is_file():
+        return None
+    cached = torch.load(EMBEDDING_CACHE, map_location="cpu", weights_only=False)
+    if cached.get("signature") != embedding_signature(pairs):
+        print(f"{EMBEDDING_CACHE} does not match this model or clip list. Re-encoding.")
+        return None
+    print(f"Loaded embeddings from {EMBEDDING_CACHE}")
+    return cached["features"]
+
+
+def save_embeddings(features, pairs):
+    EMBEDDING_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {"signature": embedding_signature(pairs), "features": features},
+        EMBEDDING_CACHE,
+    )
+    print(f"Saved embeddings to {EMBEDDING_CACHE.resolve()}")
+
+
 pairs = collect_ravdess_pairs(RAVDESS_ROOT)
 print(f"RAVDESS speech pairs: {len(pairs)}")
-features = extract_pe_embeddings(pairs)
+features = load_cached_embeddings(pairs)
+if features is None:
+    load_pe_encoder()
+    features = extract_pe_embeddings(pairs)
+    save_embeddings(features, pairs)
+    del model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 print(
     "Embedding shapes  "
     f"audio {tuple(features['audio'].shape)}  "
     f"visual {tuple(features['visual'].shape)}  "
     f"audio-visual {tuple(features['audiovisual'].shape)}"
 )
-del model
-if device.type == "cuda":
-    torch.cuda.empty_cache()
 speaker_independent_aofl(features)
