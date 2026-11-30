@@ -21,7 +21,7 @@ Each video is split into six non-overlapping windows. Every window is one traini
 ## Setup
 
 ```bash
-cd /home/computergeek/lightweight_SER
+cd /home/bitwire/lightweight_SER
 source lightweight_SER/bin/activate
 pip install -r requirements.txt
 ```
@@ -31,7 +31,7 @@ pip install -r requirements.txt
 Use the **Video_Speech** mp4s for faces. Optional but better: also unzip **Audio_Speech_Actors_01-24.zip** into the same root so MFCCs come from official 48 kHz wavs (same takes as the video soundtrack, no ffmpeg). Zenodo: [RAVDESS](https://zenodo.org/records/1188976).
 
 ```text
-/media/computergeek/SER-datasets/Ravdess/
+/media/bitwire/SER-datasets/Ravdess/
   Video_Speech_Actor_01/Actor_01/01-01-01-01-01-01-01.mp4
   Audio_Speech_Actors/Actor_01/03-01-01-01-01-01-01.wav
 ```
@@ -43,7 +43,7 @@ The first run decodes every video once and writes Haar faces + MFCCs under `data
 ```bash
 python train.py \
   --dataset ravdess \
-  --data-root /media/computergeek/SER-datasets/Ravdess \
+  --data-root /media/bitwire/SER-datasets/Ravdess \
   --out-dir outputs/ravdess \
   --num-workers 8
 ```
@@ -55,11 +55,11 @@ python evaluate.py \
   --checkpoint outputs/ravdess/best.pt \
   --split test \
   --dataset ravdess \
-  --data-root /media/computergeek/SER-datasets/Ravdess
+  --data-root /media/bitwire/SER-datasets/Ravdess
 
 python infer.py \
   --checkpoint outputs/ravdess/best.pt \
-  --video /media/computergeek/SER-datasets/Ravdess/Actor_01/01-01-01-01-01-01-01.mp4
+  --video /media/bitwire/SER-datasets/Ravdess/Actor_01/01-01-01-01-01-01-01.mp4
 
 python realtime.py --checkpoint outputs/ravdess_boost_s123/best.pt
 ```
