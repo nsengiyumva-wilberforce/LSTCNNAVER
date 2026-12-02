@@ -30,7 +30,7 @@ print(f"Using device: {device}")
 MODEL_ID = "facebook/pe-av-small"
 # Uniformly sampled frames inside each utterance. The processor default keeps
 # every frame, and a dialog is long enough to OOM the ViT attention on this GPU.
-NUM_FRAMES = 8
+NUM_FRAMES = 32
 # Frames per vision forward. The embedder otherwise stacks every frame into
 # one scaled-dot-product attention call.
 VISION_FRAME_CHUNK = 4
@@ -40,7 +40,7 @@ dtype = (
     else torch.float16
 )
 # Gitignored by *.pt and outputs/. Later runs reload this instead of encoding again.
-EMBEDDING_CACHE = Path("outputs/iemocap_pe_av_small_8frames.pt")
+EMBEDDING_CACHE = Path("outputs/iemocap_pe_av_small_32frames.pt")
 processor = None
 model = None
 
@@ -132,6 +132,8 @@ NUM_EPOCHS = 100
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 1e-4
 # L = η CE + β (γ AAC + μ CSR) + α CEN, from epoch 1.
+# CE uses inverse-frequency weights from that fold's training
+# utterances, so a rare class contributes the same total as a common one.
 # η = 10, β = 0.09, γ = 0.5, μ = 0.005, α = 1 are the
 # coefficients in Train/TrainMultiEMO.py and Sec. IV-I.
 # There the model returns 0.5 AAC + 0.005 CSR and the
@@ -714,11 +716,21 @@ def classification_scores(targets, predictions, n_classes):
     return accuracy, weighted / len(targets), per_class
 
 
-def run_epoch(aofl, loader, optimizer):
+def class_weights(labels):
+    """Inverse-frequency weights. Their average on the training rows is 1."""
+    counts = torch.bincount(labels.detach().cpu(), minlength=N_CLASSES).float()
+    present = counts > 0
+    weights = torch.zeros(N_CLASSES)
+    weights[present] = counts.sum() / (int(present.sum()) * counts[present])
+    return weights
+
+
+def run_epoch(aofl, loader, optimizer, class_weight=None):
     training = optimizer is not None
     aofl.train(training)
     totals = {"loss": 0.0, "ce": 0.0, "aac": 0.0, "csr": 0.0, "cen": 0.0}
     predictions, targets = [], []
+    weight = class_weight.to(device) if training and class_weight is not None else None
     context = torch.enable_grad() if training else torch.inference_mode()
     with context:
         for audio, visual, audiovisual, context_mask, labels in loader:
@@ -730,7 +742,7 @@ def run_epoch(aofl, loader, optimizer):
             if training:
                 optimizer.zero_grad()
             logits, shared, aac, csr = aofl(audio, visual, audiovisual, context_mask)
-            ce = F.cross_entropy(logits, labels)
+            ce = F.cross_entropy(logits, labels, weight=weight)
             cen = consistency_loss(shared, labels, CEN_TEMPERATURE)
             loss = ETA * ce + BETA * (GAMMA * aac + MU * csr) + ALPHA * cen
             if training:
@@ -806,6 +818,8 @@ def session_independent_aofl(features):
         test_mask = sessions == test_session
         val_mask = sessions == val_session
         train_mask = ~(test_mask | val_mask)
+        train_labels = features["labels"][train_mask]
+        weights = class_weights(train_labels)
         train_loader = DataLoader(
             subset(features, train_mask), batch_size=BATCH_SIZE, shuffle=True
         )
@@ -827,13 +841,21 @@ def session_independent_aofl(features):
             optimizer, factor=0.95, patience=10, threshold=1e-6
         )
         best_state, best_val_f1, best_epoch = None, -1.0, 1
+        counts = torch.bincount(train_labels, minlength=N_CLASSES).tolist()
         print(
             f"\nFold {fold_index}: test session {test_session}, "
             f"val session {val_session}, train {int(train_mask.sum())}"
         )
+        print(
+            "  class weights "
+            + "  ".join(
+                f"{name} {weight:.3f} (n={count})"
+                for name, weight, count in zip(EMOTIONS, weights.tolist(), counts)
+            )
+        )
         for epoch in range(1, NUM_EPOCHS + 1):
             train_loss, train_acc, train_f1, _ = run_epoch(
-                aofl, train_loader, optimizer
+                aofl, train_loader, optimizer, weights
             )
             val_loss, val_acc, val_f1, _ = run_epoch(aofl, val_loader, None)
             scheduler.step(val_loss["loss"])
@@ -864,6 +886,7 @@ def session_independent_aofl(features):
                 "state_dict": best_state,
                 "input_dim": int(features["audio"].shape[-1]),
                 "context_turns": CONTEXT_TURNS,
+                "class_weights": weights.tolist(),
                 "epoch": best_epoch,
                 "test_session": test_session,
                 "val_session": val_session,

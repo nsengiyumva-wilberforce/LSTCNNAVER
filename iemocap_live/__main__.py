@@ -4,7 +4,7 @@ The page shows the camera and microphone immediately. Each update scores
 the live signal when Silero hears speech. Silence leaves the last emotion.
 
     python -m iemocap_live
-    python -m iemocap_live --checkpoint outputs/iemocap_folds/fold_4.pt
+    python -m iemocap_live --checkpoint outputs/iemocap_folds_context/fold_5.pt
 """
 
 import argparse
@@ -28,13 +28,13 @@ from torch.utils.data import DataLoader, TensorDataset
 import pe_encoder_model_pe_iemocap as iemocap
 
 PAGE = Path(__file__).with_name("index.html")
-FOLD_DIR = Path(__file__).resolve().parents[1] / "outputs" / "iemocap_folds"
-ACTIVE_FOLD = 4
-FOLD_PATH = FOLD_DIR / f"fold_{ACTIVE_FOLD}.pt"
+FOLD_DIR = Path(__file__).resolve().parents[1] / "outputs" / "iemocap_folds_context"
+ACTIVE_FOLD = 1
 HEAD_PATH = Path(__file__).resolve().parents[1] / "outputs" / "iemocap_aofl.pt"
 HEADS = []
 CHECKPOINT = None
 _loaded_folds = {}
+_fold_meta = {}
 VAD = None
 FACE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 CACHE_PATH = Path(__file__).resolve().parents[1] / "outputs" / "iemocap_pe_av_small_8frames.pt"
@@ -228,22 +228,86 @@ def read_state(path):
     return blob
 
 
+def fold_path(number):
+    path = (FOLD_DIR / f"fold_{int(number)}.pt").resolve()
+    if path.parent != FOLD_DIR.resolve():
+        raise FileNotFoundError(path.name)
+    return path
+
+
 def active_checkpoint():
-    return CHECKPOINT or FOLD_PATH
+    if CHECKPOINT is not None:
+        return Path(CHECKPOINT)
+    return fold_path(ACTIVE_FOLD)
+
+
+def fold_number(path):
+    path = Path(path)
+    if path.parent.resolve() != FOLD_DIR.resolve() or not path.stem.startswith("fold_"):
+        return None
+    try:
+        return int(path.stem.split("_")[-1])
+    except ValueError:
+        return None
+
+
+def checkpoint_meta(path):
+    path = Path(path)
+    stat = path.stat()
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = _fold_meta.get(path)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    record = {"fold": fold_number(path), "file": path.name}
+    if isinstance(blob, dict):
+        for field in ("test_session", "val_session", "test_accuracy", "test_weighted_f1", "epoch"):
+            value = blob.get(field)
+            if isinstance(value, (int, float)):
+                record[field] = float(value) if isinstance(value, float) else int(value)
+    _fold_meta[path] = (key, record)
+    return record
+
+
+def fold_catalog():
+    if not FOLD_DIR.is_dir():
+        return []
+    active = active_checkpoint().resolve()
+    records = []
+    for path in sorted(FOLD_DIR.glob("fold_*.pt")):
+        if fold_number(path) is None or path.stat().st_size < 1000:
+            continue
+        try:
+            record = dict(checkpoint_meta(path))
+        except Exception as error:
+            print(f"Skipping {path.name}: {error}", flush=True)
+            continue
+        record["active"] = path.resolve() == active
+        records.append(record)
+    return records
 
 
 def head_meta(heads):
     path = active_checkpoint()
     return {
         "head": bool(heads),
-        "folds": len(heads),
-        "fold": ACTIVE_FOLD if path == FOLD_PATH else None,
+        "fold": fold_number(path),
         "weights": path.name,
     }
 
 
+def status_payload(heads):
+    return {
+        "ready": True,
+        "emotions": list(iemocap.EMOTIONS),
+        "frames": iemocap.NUM_FRAMES,
+        "folds": fold_catalog(),
+        **head_meta(heads),
+    }
+
+
 def refresh_heads():
-    """Load the fold 4 checkpoint, and reload it if that file changes."""
+    """Load the selected context-fold checkpoint, and reload it if that file changes."""
     global HEADS
     path = active_checkpoint()
     if not path.is_file() or path.stat().st_size < 1000:
@@ -263,11 +327,25 @@ def refresh_heads():
         print(f"Skipping {path.name}: {error}", flush=True)
         HEADS = []
         return HEADS
-    _loaded_folds.clear()
     _loaded_folds[path] = (key, model)
     HEADS = [model]
     print(f"Loaded emotion fold {path.name}", flush=True)
     return HEADS
+
+
+def select_fold(number):
+    """Switch the live head to one saved context fold."""
+    global ACTIVE_FOLD, CHECKPOINT
+    path = fold_path(number)
+    if not path.is_file():
+        raise FileNotFoundError(path.name)
+    with infer_lock:
+        ACTIVE_FOLD = int(number)
+        CHECKPOINT = path
+        heads = refresh_heads()
+    if not heads:
+        raise RuntimeError(f"{path.name} did not load")
+    return heads
 
 
 def modality_logits(model, active, refined):
@@ -382,8 +460,14 @@ def fit_head(cache_path=CACHE_PATH, dest=HEAD_PATH, epochs=40):
 
 
 def load_head(path):
-    global CHECKPOINT
-    CHECKPOINT = path
+    global CHECKPOINT, ACTIVE_FOLD
+    if path is None:
+        CHECKPOINT = fold_path(ACTIVE_FOLD)
+    else:
+        CHECKPOINT = Path(path)
+        number = fold_number(CHECKPOINT)
+        if number is not None:
+            ACTIVE_FOLD = number
     refresh_heads()
 
 
@@ -399,13 +483,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             heads = refresh_heads()
-            payload = {
-                "ready": True,
-                "emotions": list(iemocap.EMOTIONS),
-                "frames": iemocap.NUM_FRAMES,
-                **head_meta(heads),
-            }
-            self._send(json.dumps(payload).encode(), "application/json")
+            self._send(json.dumps(status_payload(heads)).encode(), "application/json")
             return
         self.send_error(404)
 
@@ -425,6 +503,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/face":
             self._face()
+            return
+        if path == "/api/fold":
+            self._select_fold()
             return
         if path != "/infer":
             self.send_error(404)
@@ -479,6 +560,20 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             infer_lock.release()
 
+    def _select_fold(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > 10_000:
+            self.send_error(413)
+            return
+        message = json.loads(self.rfile.read(length))
+        try:
+            heads = select_fold(message["fold"])
+        except (KeyError, TypeError, ValueError, FileNotFoundError, RuntimeError) as error:
+            body = json.dumps({"error": str(error)}).encode()
+            self._send(body, "application/json", status=400)
+            return
+        self._send(json.dumps(status_payload(heads)).encode(), "application/json")
+
     def _send(self, payload, content_type, status=200):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -491,7 +586,12 @@ def main():
     parser = argparse.ArgumentParser(description="Live audio-visual IEMOCAP stream.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
-    parser.add_argument("--checkpoint", type=Path, default=None, help="Emotion head. Defaults to fold 4.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Emotion head. Defaults to outputs/iemocap_folds_context/fold_1.pt. The page can switch folds.",
+    )
     parser.add_argument("--fit", action="store_true", help="Train one emotion head on cached embeddings and exit.")
     args = parser.parse_args()
     if args.fit:

@@ -43,6 +43,8 @@
     .face i { background: var(--face); }
     .group { margin-top: 8px; }
     .group p { margin: 0 0 2px; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+    .fold-pick { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+    .fold-pick select { font: 13px/1.3 "Avenir Next", "Segoe UI", sans-serif; letter-spacing: 0; text-transform: none; color: var(--text); background: #10110e; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; width: 100%; }
   </style>
 </head>
 <body>
@@ -65,7 +67,10 @@
     </div>
     <div class="panel" id="readout">
       <h2 id="headline">Waiting</h2>
-      <p class="status" id="fold-note">Looking for fold 4.</p>
+      <label class="fold-pick" for="fold">Context fold
+        <select id="fold"></select>
+      </label>
+      <p class="status" id="fold-note">Looking for the context folds.</p>
       <div id="emotions"></div>
       <div class="group" id="alignment">
         <p>Embedding alignment</p>
@@ -250,6 +255,45 @@
       overlayCtx.fillStyle = "#10110e"
       overlayCtx.fillText(faceLabel, dx + pad, labelY + 17 * ratio)
     }
+    let switching = false
+    function foldText(fold) {
+      const session = fold.test_session == null ? "" : " · test session " + fold.test_session
+      const accuracy = fold.test_accuracy == null ? "" : " · acc " + Number(fold.test_accuracy).toFixed(3)
+      return "Fold " + fold.fold + session + accuracy
+    }
+    function fillFolds(payload) {
+      const select = document.getElementById("fold")
+      const folds = payload.folds || []
+      const signature = folds.map(fold => fold.fold + ":" + fold.file).join(",")
+      if (select.dataset.signature !== signature) {
+        select.dataset.signature = signature
+        select.innerHTML = folds.map(fold => '<option value="' + fold.fold + '">' + foldText(fold) + "</option>").join("")
+      }
+      if (payload.fold != null && document.activeElement !== select) select.value = String(payload.fold)
+    }
+    async function chooseFold() {
+      const select = document.getElementById("fold")
+      switching = true
+      status.textContent = "Loading fold " + select.value + "…"
+      try {
+        const response = await fetch("/api/fold", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fold: Number(select.value) }),
+        })
+        const payload = await response.json()
+        if (!response.ok) {
+          status.textContent = payload.error || "That fold did not load."
+          return
+        }
+        applyStatus(payload)
+        if (running) status.textContent = "Streaming with " + weightLabel(payload) + "."
+      } catch (error) {
+        status.textContent = "The fold request failed."
+      } finally {
+        switching = false
+      }
+    }
     let faceBusy = false
     async function watchFace() {
       if (!running) return
@@ -313,16 +357,22 @@
     }
     function applyStatus(payload) {
       head = payload.head
-      emotions = payload.emotions
+      if (payload.emotions) emotions = payload.emotions
+      fillFolds(payload)
+      const active = (payload.folds || []).find(fold => fold.fold === payload.fold)
       const note = payload.head
-        ? "Using " + weightLabel(payload) + " weights."
-        : "Waiting for outputs/iemocap_folds/fold_4.pt"
+        ? "Using " + (active ? foldText(active) : weightLabel(payload)) + "."
+        : "Waiting for outputs/iemocap_folds_context."
       document.getElementById("fold-note").textContent = note
-      if (!running) document.getElementById("headline").textContent = payload.head ? "Ready to predict" : "Waiting for fold 4"
+      if (!running) document.getElementById("headline").textContent = payload.head ? "Ready to predict" : "Waiting for a fold"
     }
     function refreshStatus() {
-      fetch("/api/status").then(response => response.json()).then(applyStatus).catch(() => {})
+      if (switching) return
+      fetch("/api/status").then(response => response.json()).then(payload => {
+        if (!switching) applyStatus(payload)
+      }).catch(() => {})
     }
+    document.getElementById("fold").addEventListener("change", chooseFold)
     refreshStatus()
     setInterval(refreshStatus, 4000)
     drawMeter()
