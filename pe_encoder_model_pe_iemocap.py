@@ -30,7 +30,7 @@ print(f"Using device: {device}")
 MODEL_ID = "facebook/pe-av-small"
 # Uniformly sampled frames inside each utterance. The processor default keeps
 # every frame, and a dialog is long enough to OOM the ViT attention on this GPU.
-NUM_FRAMES = 32
+NUM_FRAMES = 8
 # Frames per vision forward. The embedder otherwise stacks every frame into
 # one scaled-dot-product attention call.
 VISION_FRAME_CHUNK = 4
@@ -40,7 +40,7 @@ dtype = (
     else torch.float16
 )
 # Gitignored by *.pt and outputs/. Later runs reload this instead of encoding again.
-EMBEDDING_CACHE = Path("outputs/iemocap_pe_av_small_32frames.pt")
+EMBEDDING_CACHE = Path("outputs/iemocap_pe_av_small_8frames.pt")
 processor = None
 model = None
 
@@ -109,7 +109,8 @@ def load_pe_encoder():
 # after that follows the method: shared/private encoders,
 # cross-modal consistency (CEN), adaptive angle constraint
 # (AAC), cosine-similarity ranking (CSR), orthogonal projection
-# refinement (OPR), and the joint classifier.
+# refinement (OPR), and the joint classifier. OPR attends over
+# the previous kept turns of the same dialog, then the target.
 # =========================================================
 IEMOCAP_ROOT = Path("/media/bitwire/SER-datasets/IEMOCAP_full_release")
 # The usual 4-class IEMOCAP set. Excited is merged into happy.
@@ -137,6 +138,9 @@ WEIGHT_DECAY = 1e-4
 # trainer multiplies that sum by β.
 ALPHA, BETA, GAMMA, MU, ETA = 1.0, 0.09, 0.5, 0.005, 10.0
 CEN_TEMPERATURE = 1.0
+# Previous kept turns from the same dialog. The target turn is last.
+# Turns outside the 4-class set have no cached embedding, so they are skipped.
+CONTEXT_TURNS = 5
 SEED = 2025
 
 # 5-fold session-independent protocol. Each session is one
@@ -447,11 +451,13 @@ class BidirectionalCrossAttention(nn.Module):
         self.key = nn.Linear(model_dim, head_dim)
         self.value = nn.Linear(model_dim, head_dim)
 
-    def forward(self, query, key, value):
+    def forward(self, query, key, value, mask=None):
         queries = self.query(query)
         keys = self.key(key)
         values = self.value(value)
         scores = torch.bmm(queries, keys.transpose(-1, -2)) / (keys.shape[-1] ** 0.5)
+        if mask is not None:
+            scores = scores.masked_fill(~mask.unsqueeze(1), torch.finfo(scores.dtype).min)
         return torch.bmm(torch.softmax(scores, dim=-1), values)
 
 
@@ -464,9 +470,9 @@ class MultiHeadAttention(nn.Module):
         )
         self.projection = nn.Linear(num_heads * head_dim, model_dim)
 
-    def forward(self, query, key, value):
+    def forward(self, query, key, value, mask=None):
         concatenated = torch.cat(
-            [head(query, key, value) for head in self.heads], dim=-1
+            [head(query, key, value, mask) for head in self.heads], dim=-1
         )
         return self.projection(concatenated)
 
@@ -481,9 +487,9 @@ class AttnLayer(nn.Module):
         self.feedforward = Feedforward(model_dim, hidden_dim, dropout_rate)
         self.add_norm_2 = AddNorm(model_dim, dropout_rate)
 
-    def forward(self, hidden):
+    def forward(self, hidden, mask=None):
         attended = self.add_norm_1(
-            hidden, lambda query: self.attention(query, hidden, hidden)
+            hidden, lambda query: self.attention(query, hidden, hidden, mask)
         )
         return self.add_norm_2(attended, self.feedforward)
 
@@ -553,27 +559,39 @@ class AOFL(nn.Module):
         self.classifier = ClassifierMLP(model_dim, model_dim, num_classes, dropout)
         self.modality_dropout = 0.05
 
-    def encode_modality(self, features, name):
+    def encode_modality(self, features, name, mask=None):
+        # A lone utterance is a sequence of length 1. A dialog window is
+        # (batch, turns, dim), oldest first, target last.
+        sequence = features.dim() == 3
+        if not sequence:
+            features = features.unsqueeze(1)
         projected = self.projections[name](features)
         shared = self.shared_encoder(projected)
         specific = self.private_encoders[name](projected)
         # Eq. (12): remove the shared-aligned component of the specific feature.
         cosine = F.cosine_similarity(shared, specific, dim=-1).unsqueeze(-1)
         refined_specific = specific - cosine * specific
-        # Eq. (13)–(15). Each clip is one utterance, so the
-        # context length is 1. The block is still the OPR transformer.
-        contextual = shared.unsqueeze(1)
+        contextual = shared
         for layer in self.context[name]:
-            contextual = layer(contextual)
-        refined_shared = contextual.squeeze(1)
+            contextual = layer(contextual, mask)
+        if sequence:
+            refined_shared = contextual[:, -1]
+            refined_specific = refined_specific[:, -1]
+            shared = shared[:, -1]
+            specific = specific[:, -1]
+        else:
+            refined_shared = contextual.squeeze(1)
+            refined_specific = refined_specific.squeeze(1)
+            shared = shared.squeeze(1)
+            specific = specific.squeeze(1)
         return refined_shared, refined_specific, shared, specific
 
-    def forward(self, audio, visual, audiovisual):
+    def forward(self, audio, visual, audiovisual, mask=None):
         features = {"audio": audio, "visual": visual, "audiovisual": audiovisual}
         refined, shared, specific = {}, {}, {}
         for name in MODALITIES:
             refined_shared, refined_specific, shared_raw, specific_raw = (
-                self.encode_modality(features[name], name)
+                self.encode_modality(features[name], name, mask)
             )
             refined[name] = torch.cat((refined_shared, refined_specific), dim=-1)
             shared[name] = shared_raw
@@ -703,14 +721,15 @@ def run_epoch(aofl, loader, optimizer):
     predictions, targets = [], []
     context = torch.enable_grad() if training else torch.inference_mode()
     with context:
-        for audio, visual, audiovisual, labels in loader:
+        for audio, visual, audiovisual, context_mask, labels in loader:
             audio = audio.to(device)
             visual = visual.to(device)
             audiovisual = audiovisual.to(device)
+            context_mask = context_mask.to(device)
             labels = labels.to(device)
             if training:
                 optimizer.zero_grad()
-            logits, shared, aac, csr = aofl(audio, visual, audiovisual)
+            logits, shared, aac, csr = aofl(audio, visual, audiovisual, context_mask)
             ce = F.cross_entropy(logits, labels)
             cen = consistency_loss(shared, labels, CEN_TEMPERATURE)
             loss = ETA * ce + BETA * (GAMMA * aac + MU * csr) + ALPHA * cen
@@ -742,8 +761,39 @@ def subset(features, mask):
         features["audio"][mask],
         features["visual"][mask],
         features["audiovisual"][mask],
+        features["context_mask"][mask],
         features["labels"][mask],
     )
+
+
+def build_dialog_context(features, pairs, turns=CONTEXT_TURNS):
+    """Stack the previous kept turns of each dialog in front of the target."""
+    if len(pairs) != features["audio"].shape[0]:
+        raise RuntimeError("Embedding rows and utterance list are different lengths.")
+    dialogs = {}
+    for index, item in enumerate(pairs):
+        dialog = item["utt"].rsplit("_", 1)[0]
+        dialogs.setdefault(dialog, []).append(index)
+    for indices in dialogs.values():
+        indices.sort(key=lambda index: (pairs[index]["start"], pairs[index]["utt"]))
+    length = turns + 1
+    width = features["audio"].shape[-1]
+    windows = {
+        name: torch.zeros(len(pairs), length, width, dtype=features[name].dtype)
+        for name in MODALITIES
+    }
+    mask = torch.zeros(len(pairs), length, dtype=torch.bool)
+    for indices in dialogs.values():
+        for position, index in enumerate(indices):
+            chosen = indices[max(0, position - turns) : position + 1]
+            start = length - len(chosen)
+            for name in MODALITIES:
+                windows[name][index, start:] = features[name][chosen]
+            mask[index, start:] = True
+    contextual = dict(features)
+    contextual.update(windows)
+    contextual["context_mask"] = mask
+    return contextual
 
 
 def session_independent_aofl(features):
@@ -807,12 +857,13 @@ def session_independent_aofl(features):
         fold_accuracy.append(test_acc)
         fold_f1.append(test_f1)
         fold_class_f1.append(per_class)
-        fold_path = Path("outputs/iemocap_folds") / f"fold_{fold_index}.pt"
+        fold_path = Path("outputs/iemocap_folds_context") / f"fold_{fold_index}.pt"
         fold_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
             {
                 "state_dict": best_state,
                 "input_dim": int(features["audio"].shape[-1]),
+                "context_turns": CONTEXT_TURNS,
                 "epoch": best_epoch,
                 "test_session": test_session,
                 "val_session": val_session,
@@ -889,10 +940,16 @@ if __name__ == "__main__":
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()
+    features = build_dialog_context(features, pairs)
+    filled = features["context_mask"].sum(dim=1).float()
     print(
         "Embedding shapes  "
         f"audio {tuple(features['audio'].shape)}  "
         f"visual {tuple(features['visual'].shape)}  "
         f"audio-visual {tuple(features['audiovisual'].shape)}"
+    )
+    print(
+        f"Dialog context: {CONTEXT_TURNS} previous turns, "
+        f"mean {filled.mean():.2f} of {CONTEXT_TURNS + 1} positions filled"
     )
     session_independent_aofl(features)
