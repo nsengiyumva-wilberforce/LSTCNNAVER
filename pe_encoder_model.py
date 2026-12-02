@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import logging
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 from transformers import PeAudioVideoConfig, PeAudioVideoModel, PeAudioVideoProcessor
@@ -31,7 +32,11 @@ NUM_FRAMES = 8
 # Frames per vision forward. The embedder otherwise stacks every frame into
 # one scaled-dot-product attention call.
 VISION_FRAME_CHUNK = 4
-dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+dtype = (
+    torch.bfloat16
+    if (device.type == "cuda" and torch.cuda.is_bf16_supported())
+    else torch.float16
+)
 # Gitignored by *.pt and outputs/. Later runs reload this instead of encoding again.
 EMBEDDING_CACHE = Path("outputs/ravdess_pe_av_small_8frames.pt")
 processor = None
@@ -64,7 +69,7 @@ PeVideoEncoderEmbedder.forward = _embed_video_frames_in_chunks
 def load_pe_encoder():
     """Load PE only when the embedding cache is missing."""
     global processor, model
-    processor = PeAudioVideoProcessor.from_pretrained(MODEL_ID)
+processor = PeAudioVideoProcessor.from_pretrained(MODEL_ID)
     processor.video_processor.do_sample_frames = True
     processor.video_processor.num_frames = NUM_FRAMES
 
@@ -83,12 +88,15 @@ def load_pe_encoder():
         vision_config.num_labels = int(pretrained_width)
 
     model = PeAudioVideoModel.from_pretrained(MODEL_ID, config=config, dtype=dtype)
-    model = model.to(device)
-    model.eval()
+model = model.to(device)
+model.eval()
     head = model.video_model.video_encoder.embedder.vision_model.timm_model.head
     proj = model.video_model.video_encoder.embedder.proj
-    print(f"Vision head {tuple(head.weight.shape)}, video proj {tuple(proj.weight.shape)}")
-    print("PE-AV model loaded successfully.")
+    print(
+        f"Vision head {tuple(head.weight.shape)}, video proj {tuple(proj.weight.shape)}"
+    )
+print("PE-AV model loaded successfully.")
+
 
 # =========================================================
 # 3. AO-FL ON FROZEN PE EMBEDDINGS
@@ -98,8 +106,9 @@ def load_pe_encoder():
 # (OpenSMILE, RoBERTa, VisExtNet, DialogueRNN). Everything
 # after that follows the method: shared/private encoders,
 # cross-modal consistency (CEN), adaptive angle constraint
-# (AAC), cosine-similarity ranking (CSR), orthogonal
-# projection refinement (OPR), and the joint classifier.
+# (AAC) from epoch 1, orthogonal projection refinement (OPR),
+# and the joint classifier. The cosine-similarity ranking
+# hinge is not used.
 # =========================================================
 RAVDESS_ROOT = Path("/media/bitwire/SER-datasets/Ravdess")
 EMOTIONS = (
@@ -124,24 +133,25 @@ HIDDEN_DIM = 1024
 DROPOUT = 0.3
 BATCH_SIZE = 64
 NUM_EPOCHS = 100
-WARMUP_EPOCHS = 15
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 1e-4
-# L = η L_C + β L_ARE + α L_CEN, with L_ARE = γ L_AAC + μ L_CSR.
-# η = 10 is the coefficient marked best in the released trainer.
-ALPHA, BETA, GAMMA, MU, ETA = 1.0, 0.09, 0.5, 0.005, 10.0
+# L = η L_C + β γ L_AAC + α L_CEN, from epoch 1. No warmup and no
+# cosine-similarity ranking hinge. η = 10 is the coefficient
+# marked best in the released trainer.
+ALPHA, BETA, GAMMA, ETA = 1.0, 0.09, 0.5, 10.0
 CEN_TEMPERATURE = 1.0
 SEED = 2025
 
-# 6-fold speaker-independent protocol. Each fold holds out four
-# actors, two male (odd ids) and two female (even ids).
-SPEAKER_FOLDS = (
-    (1, 2, 3, 4),
-    (5, 6, 7, 8),
-    (9, 10, 11, 12),
-    (13, 14, 15, 16),
-    (17, 18, 19, 20),
-    (21, 22, 23, 24),
+# CCFNet subject-independent partitions (Liang et al. 2026, Appendix B,
+# Table B1). Each fold trains on 20 actors, validates on 2, and tests
+# on 2. Entries are (test actors, validation actors).
+CCFNET_FOLDS = (
+    ((5, 12), (7, 14)),
+    ((15, 20), (16, 21)),
+    ((9, 11), (10, 22)),
+    ((3, 8), (4, 19)),
+    ((1, 17), (23, 24)),
+    ((2, 13), (6, 18)),
 )
 
 
@@ -204,8 +214,8 @@ def extract_pe_embeddings(pairs):
         inputs = processor(
             videos=[str(sample["video"])],
             audio=[str(sample["audio"])],
-            return_tensors="pt",
-            padding=True,
+        return_tensors="pt",
+        padding=True,
             sampling_rate=processor.feature_extractor.sampling_rate,
             do_sample_frames=True,
             num_frames=NUM_FRAMES,
@@ -287,7 +297,9 @@ class MultiHeadAttention(nn.Module):
         self.projection = nn.Linear(num_heads * head_dim, model_dim)
 
     def forward(self, query, key, value):
-        concatenated = torch.cat([head(query, key, value) for head in self.heads], dim=-1)
+        concatenated = torch.cat(
+            [head(query, key, value) for head in self.heads], dim=-1
+        )
         return self.projection(concatenated)
 
 
@@ -335,7 +347,16 @@ class ClassifierMLP(nn.Module):
 
 
 class AOFL(nn.Module):
-    def __init__(self, input_dim, model_dim, num_layers, num_heads, hidden_dim, dropout, num_classes):
+    def __init__(
+        self,
+        input_dim,
+        model_dim,
+        num_layers,
+        num_heads,
+        hidden_dim,
+        dropout,
+        num_classes,
+    ):
         super().__init__()
         self.projections = nn.ModuleDict(
             {name: nn.Linear(input_dim, model_dim) for name in MODALITIES}
@@ -379,8 +400,8 @@ class AOFL(nn.Module):
         features = {"audio": audio, "visual": visual, "audiovisual": audiovisual}
         refined, shared, specific = {}, {}, {}
         for name in MODALITIES:
-            refined_shared, refined_specific, shared_raw, specific_raw = self.encode_modality(
-                features[name], name
+            refined_shared, refined_specific, shared_raw, specific_raw = (
+                self.encode_modality(features[name], name)
             )
             refined[name] = torch.cat((refined_shared, refined_specific), dim=-1)
             shared[name] = shared_raw
@@ -391,29 +412,66 @@ class AOFL(nn.Module):
                     refined[name] = torch.zeros_like(refined[name])
         fused = self.fusion(torch.cat([refined[name] for name in MODALITIES], dim=-1))
         logits = self.classifier(fused)
-        aac, csr = self.angle_losses(shared, specific)
-        return logits, shared, aac, csr
+        # adaptive angle constraint
+        aac = self.angle_loss(shared, specific)
+        return logits, shared, aac
 
-    def angle_losses(self, shared, specific):
-        aac_terms = []
-        csr_terms = []
+    # def angle_loss(self, shared, specific):
+    #     """RMSE between the actual shared–specific cosine and a predicted cosine."""
+    #     terms = []
+    #     for name in MODALITIES:
+    #         actual = F.cosine_similarity(shared[name], specific[name], dim=-1)
+    #         predicted = torch.tanh(
+    #             self.angle_predictors[name](
+    #                 torch.cat((shared[name], specific[name]), dim=-1)
+    #             ).squeeze(-1)
+    #         )
+    #         terms.append(torch.sqrt(torch.mean((predicted - actual) ** 2)))
+    #     return torch.stack(terms).mean()
+
+    # def angle_loss(self, shared, specific):
+    #     """RMSE between the actual shared–specific cosine and a predicted cosine."""
+    #     terms = []
+    #     for name in MODALITIES:
+    #         # actual = F.cosine_similarity(shared[name], specific[name], dim=-1)
+    #         cos_sim = F.cosine_similarity(shared[name], specific[name], dim=-1).clamp(
+    #             -1.0 + 1e-6, 1.0 - 1e-6
+    #         )
+    #         angular_dist = torch.acos(cos_sim)  # Range: [0, pi]
+    #         actual = 1.0 - (angular_dist / torch.pi)  # Normalized similarity [0, 1]
+
+    #         predicted = torch.tanh(
+    #             self.angle_predictors[name](
+    #                 torch.cat((shared[name], specific[name]), dim=-1)
+    #             ).squeeze(-1)
+    #         )
+    #         terms.append(torch.sqrt(torch.mean((predicted - actual) ** 2)))
+    #     return torch.stack(terms).mean()
+
+        # 0.7917
+    def angle_loss(self, shared, specific):
+        """RMSE between the actual shared–specific cosine and a predicted cosine."""
+        terms = []
         for name in MODALITIES:
-            actual = F.cosine_similarity(shared[name], specific[name], dim=-1)
+            # actual = F.cosine_similarity(shared[name], specific[name], dim=-1)
+            q_a, _ = torch.linalg.qr(shared[name])  # (D, k)
+            q_b, _ = torch.linalg.qr(specific[name])  # (D, k)
+            s = torch.linalg.svdvals(q_a.T @ q_b).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
+            actual = torch.acos(s)  # k angles between subspaces
+            logging.info(f"actual: {actual}")
+            logging.info(f"shared[name]: {shared[name]}")
+            logging.info(f"specific[name]: {specific[name]}")
+
             predicted = torch.tanh(
                 self.angle_predictors[name](
                     torch.cat((shared[name], specific[name]), dim=-1)
                 ).squeeze(-1)
             )
-            aac_terms.append(torch.sqrt(torch.mean((predicted - actual) ** 2)))
-            # θ is the shared-specific angle and φ is the cross-modal
-            # shared angle. The constraint is θ > φ, so cos(θ) < cos(φ).
-            others = [shared[other] for other in MODALITIES if other != name]
-            hinges = [
-                F.relu(actual - F.cosine_similarity(shared[name], other, dim=-1))
-                for other in others
-            ]
-            csr_terms.append(torch.stack(hinges).mean())
-        return torch.stack(aac_terms).mean(), torch.stack(csr_terms).mean()
+
+            logging.info(f"predicted: {predicted}")
+            logging.info(f"predicted - actual: {predicted - actual}")
+            terms.append(torch.sqrt(torch.mean((predicted - actual) ** 2)))
+        return torch.stack(terms).mean()
 
 
 def consistency_loss(shared, labels, temperature):
@@ -439,7 +497,9 @@ def consistency_loss(shared, labels, temperature):
 def classification_scores(targets, predictions, n_classes):
     targets = targets.tolist()
     predictions = predictions.tolist()
-    accuracy = sum(int(gold == pred) for gold, pred in zip(targets, predictions)) / len(targets)
+    accuracy = sum(int(gold == pred) for gold, pred in zip(targets, predictions)) / len(
+        targets
+    )
     weighted = 0.0
     per_class = []
     for label in range(n_classes):
@@ -450,16 +510,18 @@ def classification_scores(targets, predictions, n_classes):
         predicted = sum(pred == label for pred in predictions)
         precision = true_positive / predicted if predicted else 0.0
         recall = true_positive / support if support else 0.0
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        )
         per_class.append(f1)
         weighted += f1 * support
     return accuracy, weighted / len(targets), per_class
 
 
-def run_epoch(aofl, loader, optimizer, epoch):
+def run_epoch(aofl, loader, optimizer):
     training = optimizer is not None
     aofl.train(training)
-    totals = {"loss": 0.0, "ce": 0.0, "aac": 0.0, "csr": 0.0, "cen": 0.0}
+    totals = {"loss": 0.0, "ce": 0.0, "aac": 0.0, "cen": 0.0}
     predictions, targets = [], []
     context = torch.enable_grad() if training else torch.inference_mode()
     with context:
@@ -470,14 +532,10 @@ def run_epoch(aofl, loader, optimizer, epoch):
             labels = labels.to(device)
             if training:
                 optimizer.zero_grad()
-            logits, shared, aac, csr = aofl(audio, visual, audiovisual)
+            logits, shared, aac = aofl(audio, visual, audiovisual)
             ce = F.cross_entropy(logits, labels)
             cen = consistency_loss(shared, labels, CEN_TEMPERATURE)
-            if epoch < WARMUP_EPOCHS:
-                loss = ce
-            else:
-                are = GAMMA * aac + MU * csr
-                loss = ETA * ce + BETA * are + ALPHA * cen
+            loss = ETA * ce + BETA * GAMMA * aac + ALPHA * cen
             if training:
                 loss.backward()
                 optimizer.step()
@@ -485,7 +543,6 @@ def run_epoch(aofl, loader, optimizer, epoch):
             totals["loss"] += loss.item() * batch
             totals["ce"] += ce.item() * batch
             totals["aac"] += aac.item() * batch
-            totals["csr"] += csr.item() * batch
             totals["cen"] += cen.item() * batch
             predictions.append(logits.argmax(dim=-1).cpu())
             targets.append(labels.cpu())
@@ -495,13 +552,6 @@ def run_epoch(aofl, loader, optimizer, epoch):
         torch.cat(targets), torch.cat(predictions), N_CLASSES
     )
     return averaged, accuracy, weighted_f1, per_class
-
-
-def validation_actors(test_actors):
-    remaining = [actor for actor in range(1, 25) if actor not in test_actors]
-    male = next(actor for actor in remaining if actor % 2 == 1)
-    female = next(actor for actor in remaining if actor % 2 == 0)
-    return (male, female)
 
 
 def subset(features, mask):
@@ -516,16 +566,17 @@ def subset(features, mask):
 def speaker_independent_aofl(features):
     fold_accuracy, fold_f1 = [], []
     fold_class_f1 = []
-    for fold_index, test_actors in enumerate(SPEAKER_FOLDS, start=1):
+    for fold_index, (test_actors, val_actors) in enumerate(CCFNET_FOLDS, start=1):
         set_seed(SEED + fold_index)
-        val_actors = validation_actors(test_actors)
         test_set = set(test_actors)
         val_set = set(val_actors)
         actors = features["actors"]
         train_mask = ~torch.isin(actors, torch.tensor(sorted(test_set | val_set)))
         val_mask = torch.isin(actors, torch.tensor(val_actors))
         test_mask = torch.isin(actors, torch.tensor(test_actors))
-        train_loader = DataLoader(subset(features, train_mask), batch_size=BATCH_SIZE, shuffle=True)
+        train_loader = DataLoader(
+            subset(features, train_mask), batch_size=BATCH_SIZE, shuffle=True
+        )
         val_loader = DataLoader(subset(features, val_mask), batch_size=BATCH_SIZE)
         test_loader = DataLoader(subset(features, test_mask), batch_size=BATCH_SIZE)
         aofl = AOFL(
@@ -537,7 +588,9 @@ def speaker_independent_aofl(features):
             DROPOUT,
             N_CLASSES,
         ).to(device)
-        optimizer = torch.optim.Adam(aofl.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+        optimizer = torch.optim.Adam(
+            aofl.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
+        )
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, factor=0.95, patience=10, threshold=1e-6
         )
@@ -547,22 +600,27 @@ def speaker_independent_aofl(features):
             f"val actors {val_actors}, train {int(train_mask.sum())}"
         )
         for epoch in range(1, NUM_EPOCHS + 1):
-            train_loss, train_acc, train_f1, _ = run_epoch(aofl, train_loader, optimizer, epoch)
-            val_loss, val_acc, val_f1, _ = run_epoch(aofl, val_loader, None, epoch)
+            train_loss, train_acc, train_f1, _ = run_epoch(
+                aofl, train_loader, optimizer
+            )
+            val_loss, val_acc, val_f1, _ = run_epoch(aofl, val_loader, None)
             scheduler.step(val_loss["loss"])
             if val_f1 > best_val_f1:
                 best_val_f1 = val_f1
                 best_epoch = epoch
-                best_state = {key: value.detach().cpu().clone() for key, value in aofl.state_dict().items()}
+                best_state = {
+                    key: value.detach().cpu().clone()
+                    for key, value in aofl.state_dict().items()
+                }
             if epoch == 1 or epoch % 10 == 0 or epoch == NUM_EPOCHS:
                 print(
                     f"  epoch {epoch:3d}  train acc {train_acc:.3f} wF1 {train_f1:.3f}  "
                     f"val acc {val_acc:.3f} wF1 {val_f1:.3f}  "
                     f"loss {train_loss['loss']:.3f} ce {train_loss['ce']:.3f} "
-                    f"aac {train_loss['aac']:.3f} csr {train_loss['csr']:.3f} cen {train_loss['cen']:.3f}"
+                    f"aac {train_loss['aac']:.3f} cen {train_loss['cen']:.3f}"
                 )
         aofl.load_state_dict(best_state)
-        _, test_acc, test_f1, per_class = run_epoch(aofl, test_loader, None, NUM_EPOCHS)
+        _, test_acc, test_f1, per_class = run_epoch(aofl, test_loader, None)
         fold_accuracy.append(test_acc)
         fold_f1.append(test_f1)
         fold_class_f1.append(per_class)
@@ -573,7 +631,7 @@ def speaker_independent_aofl(features):
         del aofl, optimizer
         if device.type == "cuda":
             torch.cuda.empty_cache()
-    print("\nSpeaker-independent 6-fold results")
+    print("\n subject-independent 6-fold results")
     print(f"Accuracy  {sum(fold_accuracy) / len(fold_accuracy):.4f}")
     print(f"Weighted F1  {sum(fold_f1) / len(fold_f1):.4f}")
     print("Per-emotion F1")

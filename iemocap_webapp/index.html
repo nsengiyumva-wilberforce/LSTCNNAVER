@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IEMOCAP audio-visual</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #12130f;
+      --panel: #1c1e18;
+      --line: #31342a;
+      --text: #f3efe4;
+      --muted: #a39e90;
+      --accent: #e0a34a;
+      --neu: #9a9c92;
+      --hap: #e0a34a;
+      --exc: #f0c36a;
+      --sad: #7ea0c4;
+      --ang: #d4654e;
+      --fru: #c48462;
+      --fea: #8d7eae;
+      --sur: #6fb3a6;
+      --dis: #7d9a78;
+      --oth: #8a8478;
+      --xxx: #6e6a62;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.45 "Avenir Next", "Segoe UI", sans-serif;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      align-items: end;
+      padding: 22px 28px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    h1 {
+      margin: 0;
+      font-family: Palatino, "Iowan Old Style", Georgia, serif;
+      font-size: 28px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+    }
+    .kicker {
+      margin: 0 0 4px;
+      color: var(--accent);
+      font-size: 12px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+    .count { margin: 0; color: var(--muted); }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) 1fr;
+      height: calc(100vh - 86px);
+    }
+    aside, main { min-height: 0; }
+    aside {
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--line);
+    }
+    .filters { padding: 14px 16px 8px; border-bottom: 1px solid var(--line); }
+    .row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    button, input {
+      font: inherit;
+      color: var(--text);
+      background: transparent;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+    button { cursor: pointer; }
+    button.on { border-color: var(--accent); color: var(--accent); }
+    input[type="search"] {
+      width: 100%;
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--panel);
+    }
+    #list { overflow: auto; padding: 6px; }
+    .item {
+      display: grid;
+      grid-template-columns: 92px 1fr auto;
+      gap: 8px;
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .item strong { font-weight: 560; }
+    .item small, .meta small { color: var(--muted); }
+    .item.on { background: var(--panel); }
+    .tag {
+      display: inline-block;
+      min-width: 78px;
+      border-radius: 999px;
+      padding: 2px 8px;
+      text-align: center;
+      font-size: 12px;
+      background: color-mix(in srgb, var(--tone) 22%, transparent);
+      color: var(--tone);
+    }
+    main { overflow: auto; padding: 22px 28px 40px; }
+    .stage {
+      display: grid;
+      grid-template-columns: minmax(280px, 520px) 1fr;
+      gap: 22px;
+      align-items: start;
+    }
+    video, #strip {
+      width: 100%;
+      background: #000;
+      border-radius: 12px;
+    }
+    video { aspect-ratio: 4 / 3; object-fit: contain; }
+    #strip { display: none; margin-top: 10px; }
+    #strip.show { display: block; }
+    audio { width: 100%; margin-top: 10px; }
+    .status { min-height: 1.2em; color: var(--muted); margin: 8px 0 0; }
+    h2 {
+      margin: 0 0 8px;
+      font-family: Palatino, Georgia, serif;
+      font-size: 26px;
+      font-weight: 500;
+    }
+    .quote { margin: 0 0 14px; font-size: 18px; }
+    .facts { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 16px; color: var(--muted); }
+    .bars { display: grid; gap: 6px; max-width: 280px; }
+    .bars div { display: grid; grid-template-columns: 76px 1fr 28px; gap: 8px; align-items: center; }
+    .bars span { height: 6px; background: var(--line); border-radius: 99px; }
+    .bars i { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+    #turns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 18px; }
+    #turns button { border-radius: 8px; }
+    .empty { color: var(--muted); padding: 18px; }
+    @media (max-width: 900px) {
+      .layout, .stage { grid-template-columns: 1fr; }
+      .layout { height: auto; }
+      aside { border-right: 0; border-bottom: 1px solid var(--line); }
+      #list { max-height: 42vh; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <p class="kicker">Session-independent set</p>
+      <h1>IEMOCAP audio and speaker video</h1>
+    </div>
+    <p class="count" id="count"></p>
+  </header>
+  <div class="layout">
+    <aside>
+      <div class="filters">
+        <div class="row" id="sessions"></div>
+        <div class="row" id="speakers"></div>
+        <div class="row" id="scope"></div>
+        <div class="row" id="emotions"></div>
+        <input id="query" type="search" placeholder="Utterance or words" autocomplete="off">
+      </div>
+      <div id="list"></div>
+    </aside>
+    <main>
+      <div class="stage">
+        <div>
+          <video id="video" muted playsinline preload="metadata"></video>
+          <audio id="audio" controls preload="none"></audio>
+          <p class="status" id="status"></p>
+          <img id="strip" alt="Eight frames from the speaker crop">
+        </div>
+        <div>
+          <h2 id="title">Choose an utterance</h2>
+          <p class="quote" id="quote"></p>
+          <div class="facts" id="facts"></div>
+          <div class="bars" id="bars"></div>
+          <div class="row" style="margin-top: 16px">
+            <button id="frames" type="button">Show the 8 encoder frames</button>
+          </div>
+          <div id="turns"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script>
+    const state = {
+      items: [],
+      session: 0,
+      speaker: "",
+      protocol: true,
+      emotions: new Set(),
+      query: "",
+      selected: "",
+      shown: 0,
+      token: 0,
+    }
+    const list = document.getElementById("list")
+    const video = document.getElementById("video")
+    const audio = document.getElementById("audio")
+    const strip = document.getElementById("strip")
+
+    function escapeHtml(text) {
+      return String(text).replace(/[&<>"']/g, character => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      })[character])
+    }
+    function tone(code) {
+      return ({neu:"var(--neu)",hap:"var(--hap)",exc:"var(--exc)",sad:"var(--sad)",ang:"var(--ang)",fru:"var(--fru)",fea:"var(--fea)",sur:"var(--sur)",dis:"var(--dis)",xxx:"var(--xxx)"})[code] || "var(--oth)"
+    }
+    function matches(item) {
+      if (state.session && item.session !== state.session) return false
+      if (state.speaker && item.speaker !== state.speaker) return false
+      if (state.protocol && !item.in_protocol) return false
+      if (state.emotions.size && !state.emotions.has(item.emotion)) return false
+      if (state.query) {
+        const hay = (item.utt + " " + item.text).toLowerCase()
+        if (!hay.includes(state.query)) return false
+      }
+      return true
+    }
+    function filtered() { return state.items.filter(matches) }
+    function chip(parent, label, on, action) {
+      const button = document.createElement("button")
+      button.type = "button"
+      button.textContent = label
+      button.className = on ? "on" : ""
+      button.addEventListener("click", action)
+      parent.appendChild(button)
+    }
+    function renderFilters() {
+      const sessions = document.getElementById("sessions")
+      const speakers = document.getElementById("speakers")
+      const scope = document.getElementById("scope")
+      const emotions = document.getElementById("emotions")
+      sessions.replaceChildren()
+      speakers.replaceChildren()
+      scope.replaceChildren()
+      emotions.replaceChildren()
+      chip(sessions, "All sessions", state.session === 0, () => { state.session = 0; draw() })
+      for (let session = 1; session <= 5; session += 1) {
+        chip(sessions, "Session " + session, state.session === session, () => { state.session = session; draw() })
+      }
+      chip(speakers, "Both", state.speaker === "", () => { state.speaker = ""; draw() })
+      chip(speakers, "Female", state.speaker === "F", () => { state.speaker = "F"; draw() })
+      chip(speakers, "Male", state.speaker === "M", () => { state.speaker = "M"; draw() })
+      chip(scope, "4-class", state.protocol, () => { state.protocol = true; state.emotions.clear(); draw() })
+      chip(scope, "Every label", !state.protocol, () => { state.protocol = false; draw() })
+      const order = ["neu", "hap", "exc", "sad", "ang", "fru", "fea", "sur", "dis", "oth", "xxx"]
+      const codes = []
+      const seen = new Set()
+      for (const item of state.items) {
+        if (state.protocol && !item.in_protocol) continue
+        if (seen.has(item.emotion)) continue
+        seen.add(item.emotion)
+        codes.push(item.emotion)
+      }
+      codes.sort((left, right) => {
+        const rank = code => { const index = order.indexOf(code); return index < 0 ? 99 : index }
+        return rank(left) - rank(right)
+      })
+      for (const code of codes) {
+        const sample = state.items.find(item => item.emotion === code)
+        chip(emotions, sample.emotion_name, state.emotions.has(code), () => {
+          if (state.emotions.has(code)) state.emotions.delete(code)
+          else state.emotions.add(code)
+          draw()
+        })
+      }
+    }
+    function renderList(reset) {
+      const rows = filtered()
+      document.getElementById("count").textContent = rows.length + " utterances"
+      if (reset) {
+        state.shown = 120
+        list.replaceChildren()
+      }
+      const have = list.querySelectorAll(".item").length
+      const slice = rows.slice(have, state.shown)
+      if (!rows.length) {
+        list.innerHTML = '<p class="empty">Nothing matches these filters.</p>'
+        return
+      }
+      for (const item of slice) {
+        const button = document.createElement("button")
+        button.type = "button"
+        button.className = "item" + (item.utt === state.selected ? " on" : "")
+        button.dataset.utt = item.utt
+        const duration = (item.end - item.start).toFixed(1)
+        button.innerHTML = '<span class="tag" style="--tone:' + tone(item.emotion) + '">' + escapeHtml(item.emotion_name) + '</span><span><strong>' + escapeHtml(item.utt) + '</strong><br><small>Session ' + item.session + ' · ' + (item.speaker === "F" ? "female" : "male") + '</small></span><small>' + duration + 's</small>'
+        button.addEventListener("click", () => select(item.utt))
+        list.appendChild(button)
+      }
+    }
+    function draw() {
+      renderFilters()
+      renderList(true)
+    }
+    function bar(label, value) {
+      const width = Math.max(0, Math.min(5, value)) / 5 * 100
+      return '<div><small>' + label + '</small><span><i style="width:' + width + '%"></i></span><small>' + value.toFixed(1) + '</small></div>'
+    }
+    function select(utt) {
+      const item = state.items.find(row => row.utt === utt)
+      if (!item) return
+      state.selected = utt
+      const token = ++state.token
+      document.querySelectorAll(".item").forEach(node => node.classList.toggle("on", node.dataset.utt === utt))
+      const params = new URLSearchParams(location.search)
+      params.set("utt", utt)
+      history.replaceState(null, "", "?" + params.toString())
+      document.getElementById("title").textContent = item.emotion_name
+      document.getElementById("quote").textContent = item.text || "No transcription."
+      const protocol = item.in_protocol ? (item.emotion === "exc" ? "4-class, merged into happy" : "4-class") : "outside the 4-class set"
+      document.getElementById("facts").innerHTML = [
+        "Session " + item.session,
+        item.speaker === "F" ? "Female" : "Male",
+        item.start.toFixed(2) + "–" + item.end.toFixed(2) + " s",
+        protocol,
+        item.utt,
+      ].map(text => "<span>" + text + "</span>").join("")
+      document.getElementById("bars").innerHTML = bar("Valence", item.valence) + bar("Arousal", item.arousal) + bar("Dominance", item.dominance)
+      document.getElementById("status").textContent = "Preparing the speaker crop…"
+      strip.classList.remove("show")
+      strip.removeAttribute("src")
+      video.pause()
+      audio.pause()
+      video.src = "/media/video/" + utt + ".mp4"
+      audio.src = "/media/audio/" + utt + ".wav"
+      video.load()
+      const turns = state.items.filter(row => row.dialog === item.dialog).sort((a, b) => a.start - b.start)
+      const holder = document.getElementById("turns")
+      holder.replaceChildren()
+      for (const turn of turns) {
+        const button = document.createElement("button")
+        button.type = "button"
+        button.textContent = turn.speaker + " " + turn.emotion
+        button.className = turn.utt === utt ? "on" : ""
+        button.addEventListener("click", () => select(turn.utt))
+        holder.appendChild(button)
+      }
+      video.onloadeddata = () => {
+        if (token === state.token) document.getElementById("status").textContent = "Sentence audio with the speaker crop."
+      }
+      video.onerror = () => {
+        if (token === state.token) document.getElementById("status").textContent = "The crop could not be encoded."
+      }
+    }
+    audio.addEventListener("play", () => video.play())
+    audio.addEventListener("pause", () => video.pause())
+    audio.addEventListener("seeked", () => { video.currentTime = audio.currentTime })
+    document.getElementById("frames").addEventListener("click", () => {
+      if (!state.selected) return
+      strip.src = "/media/frames/" + state.selected + ".jpg?t=" + Date.now()
+      strip.classList.add("show")
+      document.getElementById("status").textContent = "Eight frames across the utterance, same crop as the encoder."
+    })
+    document.getElementById("query").addEventListener("input", event => {
+      state.query = event.target.value.trim().toLowerCase()
+      renderList(true)
+    })
+    list.addEventListener("scroll", () => {
+      if (list.scrollTop + list.clientHeight < list.scrollHeight - 40) return
+      const rows = filtered()
+      if (state.shown >= rows.length) return
+      state.shown += 120
+      renderList(false)
+    })
+    document.addEventListener("keydown", event => {
+      if (event.target.id === "query") return
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+      const rows = filtered()
+      const index = rows.findIndex(item => item.utt === state.selected)
+      const next = rows[index + (event.key === "ArrowDown" ? 1 : -1)]
+      if (!next) return
+      event.preventDefault()
+      select(next.utt)
+      document.querySelector('.item[data-utt="' + next.utt + '"]')?.scrollIntoView({block: "nearest"})
+    })
+    fetch("/api/utterances").then(response => response.json()).then(items => {
+      state.items = items
+      draw()
+      const requested = new URLSearchParams(location.search).get("utt")
+      const rows = filtered()
+      const pick = (requested && rows.some(item => item.utt === requested)) ? requested : rows[0].utt
+      const index = rows.findIndex(item => item.utt === pick)
+      if (index >= state.shown) {
+        state.shown = index + 1
+        renderList(true)
+      }
+      select(pick)
+    })
+  </script>
+</body>
+</html>

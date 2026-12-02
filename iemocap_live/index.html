@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IEMOCAP live stream</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #10110e;
+      --panel: #1b1d17;
+      --line: #32352b;
+      --text: #f4f0e6;
+      --muted: #a39e90;
+      --accent: #e0a34a;
+      --voice: #7ea0c4;
+      --face: #d4654e;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body { margin: 0; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.3 "Avenir Next", "Segoe UI", sans-serif; }
+    header { display: flex; justify-content: space-between; align-items: center; flex: none; padding: 10px 18px; border-bottom: 1px solid var(--line); }
+    h1 { margin: 0; font-family: Palatino, Georgia, serif; font-size: 22px; font-weight: 500; }
+    .kicker { margin: 0 0 2px; color: var(--accent); letter-spacing: 0.14em; text-transform: uppercase; font-size: 11px; }
+    button { font: inherit; color: var(--bg); background: var(--accent); border: 0; border-radius: 999px; padding: 7px 14px; cursor: pointer; }
+    button[disabled] { opacity: 0.5; cursor: default; }
+    .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(280px, 0.75fr); gap: 14px; padding: 12px 16px; }
+    .stage { min-height: 0; display: flex; flex-direction: column; }
+    video, #meter { width: 100%; background: #000; border-radius: 12px; display: block; }
+    .screen { position: relative; flex: 1; min-height: 0; }
+    .screen video { height: 100%; object-fit: cover; transform: scaleX(-1); }
+    #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; border-radius: 12px; }
+    #meter { flex: none; height: 72px; margin-top: 8px; }
+    #grab { display: none; }
+    .wave-label { margin: 4px 2px 0; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+    .status { margin: 2px 0 0; color: var(--muted); }
+    .panel { min-height: 0; overflow: hidden; background: var(--panel); border-radius: 12px; padding: 12px 14px; }
+    h2 { margin: 0 0 4px; font-family: Palatino, Georgia, serif; font-size: 22px; font-weight: 500; }
+    .row { display: grid; grid-template-columns: 88px 1fr 36px; gap: 8px; align-items: center; margin: 3px 0; }
+    .track { height: 6px; background: #2c2e26; border-radius: 99px; overflow: hidden; }
+    .track i { display: block; height: 100%; width: 0; background: var(--accent); }
+    .voice i { background: var(--voice); }
+    .face i { background: var(--face); }
+    .group { margin-top: 8px; }
+    .group p { margin: 0 0 2px; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <p class="kicker">Live audio and video</p>
+      <h1>IEMOCAP stream</h1>
+    </div>
+    <button id="start" type="button">Start stream</button>
+  </header>
+  <div class="layout">
+    <div class="stage">
+      <div class="screen">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+      <canvas id="meter" height="72"></canvas>
+      <p class="wave-label" id="wave-label">Microphone · live</p>
+      <p class="status" id="status">The camera and microphone stay live.</p>
+    </div>
+    <div class="panel" id="readout">
+      <h2 id="headline">Waiting</h2>
+      <p class="status" id="fold-note">Looking for fold 4.</p>
+      <div id="emotions"></div>
+      <div class="group" id="alignment">
+        <p>Embedding alignment</p>
+        <div class="row"><span>Voice–face</span><div class="track"><i id="cos-av"></i></div><span id="cos-av-n">0</span></div>
+        <div class="row"><span>Voice–fused</span><div class="track"><i id="cos-af"></i></div><span id="cos-af-n">0</span></div>
+        <div class="row"><span>Face–fused</span><div class="track face"><i id="cos-vf"></i></div><span id="cos-vf-n">0</span></div>
+      </div>
+    </div>
+  </div>
+  <canvas id="grab" width="336" height="336" hidden></canvas>
+  <script>
+    const video = document.getElementById("video")
+    const status = document.getElementById("status")
+    const start = document.getElementById("start")
+    const grab = document.getElementById("grab")
+    const grabCtx = grab.getContext("2d", { willReadFrequently: true })
+    const meter = document.getElementById("meter")
+    const meterCtx = meter.getContext("2d")
+    const overlay = document.getElementById("overlay")
+    const overlayCtx = overlay.getContext("2d")
+    let faceBox = null
+    let faceLabel = ""
+    const frames = []
+    let audioRate = 48000
+    let running = false
+    let head = false
+    let emotions = ["neutral", "happy", "sad", "angry"]
+    const pcm = []
+
+    function bar(id, value) {
+      const shown = Math.max(-1, Math.min(1, value))
+      document.getElementById(id).style.width = ((shown + 1) / 2 * 100) + "%"
+      document.getElementById(id + "-n").textContent = shown.toFixed(2)
+    }
+    function probabilityRows(title, values, tone) {
+      return '<div class="group"><p>' + title + '</p>' + emotions.map((name, index) => {
+        const probability = values[index] || 0
+        return '<div class="row"><span>' + name + '</span><div class="track ' + tone + '"><i style="width:' + (probability * 100) + '%"></i></div><span>' + probability.toFixed(2) + '</span></div>'
+      }).join("") + "</div>"
+    }
+    function render(payload) {
+      if (payload.face_box) faceBox = payload.face_box
+      else if (payload.has_face === false) faceBox = null
+      if (payload.skip === "quiet") {
+        document.getElementById("headline").textContent = "Quiet"
+        return
+      }
+      document.getElementById("alignment").hidden = false
+      bar("cos-av", payload.cos_audio_visual)
+      bar("cos-af", payload.cos_audio_fused)
+      bar("cos-vf", payload.cos_visual_fused)
+      const holder = document.getElementById("emotions")
+      if (!payload.head) {
+        document.getElementById("headline").textContent = "Encoder live"
+        holder.innerHTML = "<p>No trained emotion head is loaded.</p>"
+        return
+      }
+      const foldLabel = weightLabel(payload)
+      const best = payload.fused.indexOf(Math.max(...payload.fused))
+      faceLabel = emotions[best]
+      document.getElementById("headline").textContent = faceLabel
+      holder.innerHTML = probabilityRows("Fused · " + foldLabel, payload.fused, "") + probabilityRows("Face", payload.face, "face") + probabilityRows("Voice", payload.voice, "voice")
+    }
+    function captureWindow() {
+      const chosen = frames.slice(-8)
+      const copy = pcm.slice()
+      const audio = new Float32Array(copy.length)
+      for (let i = 0; i < copy.length; i += 1) audio[i] = copy[i]
+      let binary = ""
+      const bytes = new Uint8Array(audio.buffer)
+      const block = 8192
+      for (let offset = 0; offset < bytes.length; offset += block) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + block))
+      }
+      return { sample_rate: audioRate, audio: btoa(binary), frames: chosen }
+    }
+    async function loop() {
+      if (!running) return
+      if (frames.length < 1 || pcm.length < audioRate * 0.2) {
+        setTimeout(loop, 80)
+        return
+      }
+      status.textContent = "Reading the live signal…"
+      try {
+        const response = await fetch("/infer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(captureWindow()),
+        })
+        const payload = await response.json()
+        if (response.status === 429) status.textContent = "The previous window is still encoding."
+        else if (!response.ok) status.textContent = payload.error || "The window failed."
+        else {
+          render(payload)
+          if (payload.skip === "quiet") status.textContent = "Silero found no speech. The last emotion stays."
+          else status.textContent = "Silero speech " + Math.round(payload.speech * 100) + "%, " + (payload.has_face ? "face and voice, " : "voice, no face, ") + weightLabel(payload) + ", " + payload.ms + " ms."
+        }
+      } catch (error) {
+        status.textContent = "The stream request failed."
+      }
+      if (running) setTimeout(loop, 300)
+    }
+    function drawMeter() {
+      requestAnimationFrame(drawMeter)
+      const width = Math.max(1, Math.floor(meter.clientWidth * devicePixelRatio))
+      const height = Math.max(1, Math.floor(meter.clientHeight * devicePixelRatio))
+      if (meter.width !== width || meter.height !== height) {
+        meter.width = width
+        meter.height = height
+      }
+      meterCtx.fillStyle = "#000"
+      meterCtx.fillRect(0, 0, width, height)
+      const mid = height / 2
+      meterCtx.strokeStyle = "#32352b"
+      meterCtx.lineWidth = devicePixelRatio
+      meterCtx.beginPath()
+      meterCtx.moveTo(0, mid)
+      meterCtx.lineTo(width, mid)
+      meterCtx.stroke()
+      const total = pcm.length
+      if (total < 2) return
+      meterCtx.strokeStyle = "#e0a34a"
+      meterCtx.lineWidth = Math.max(1, devicePixelRatio)
+      meterCtx.beginPath()
+      const step = total / width
+      for (let x = 0; x < width; x += 1) {
+        const start = Math.floor(x * step)
+        const end = Math.min(total, Math.max(start + 1, Math.floor((x + 1) * step)))
+        let low = 1
+        let high = -1
+        for (let i = start; i < end; i += 1) {
+          const sample = pcm[i]
+          if (sample < low) low = sample
+          if (sample > high) high = sample
+        }
+        meterCtx.moveTo(x + 0.5, mid - high * mid * 0.92)
+        meterCtx.lineTo(x + 0.5, mid - low * mid * 0.92)
+      }
+      meterCtx.stroke()
+    }
+    function drawFace() {
+      requestAnimationFrame(drawFace)
+      const width = Math.max(1, Math.floor(overlay.clientWidth * devicePixelRatio))
+      const height = Math.max(1, Math.floor(overlay.clientHeight * devicePixelRatio))
+      if (overlay.width !== width || overlay.height !== height) {
+        overlay.width = width
+        overlay.height = height
+      }
+      overlayCtx.clearRect(0, 0, width, height)
+      if (!faceBox || !video.videoWidth || !overlay.clientWidth) return
+      const elementWidth = overlay.clientWidth
+      const elementHeight = overlay.clientHeight
+      const scale = Math.max(elementWidth / video.videoWidth, elementHeight / video.videoHeight)
+      const offsetX = (video.videoWidth * scale - elementWidth) / 2
+      const offsetY = (video.videoHeight * scale - elementHeight) / 2
+      const side = Math.min(video.videoWidth, video.videoHeight)
+      const rawX = (video.videoWidth - side) / 2 + faceBox.x * side
+      const rawY = (video.videoHeight - side) / 2 + faceBox.y * side
+      const rawW = faceBox.w * side
+      const rawH = faceBox.h * side
+      let dx = elementWidth - (rawX * scale - offsetX) - rawW * scale
+      let dy = rawY * scale - offsetY
+      let dw = rawW * scale
+      let dh = rawH * scale
+      const ratio = devicePixelRatio
+      dx *= ratio
+      dy *= ratio
+      dw *= ratio
+      dh *= ratio
+      overlayCtx.strokeStyle = "#3DDC84"
+      overlayCtx.lineWidth = 3 * ratio
+      overlayCtx.strokeRect(dx, dy, dw, dh)
+      if (!faceLabel) return
+      overlayCtx.font = "600 " + Math.round(18 * ratio) + "px Avenir Next, Segoe UI, sans-serif"
+      const pad = 6 * ratio
+      const textWidth = overlayCtx.measureText(faceLabel).width
+      const labelHeight = 24 * ratio
+      let labelY = dy - labelHeight - 4 * ratio
+      if (labelY < 0) labelY = dy + 4 * ratio
+      overlayCtx.fillStyle = "#3DDC84"
+      overlayCtx.fillRect(dx, labelY, textWidth + pad * 2, labelHeight)
+      overlayCtx.fillStyle = "#10110e"
+      overlayCtx.fillText(faceLabel, dx + pad, labelY + 17 * ratio)
+    }
+    let faceBusy = false
+    async function watchFace() {
+      if (!running) return
+      const frame = frames[frames.length - 1]
+      if (!faceBusy && frame) {
+        faceBusy = true
+        try {
+          const response = await fetch("/face", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ frames: [frame] }),
+          })
+          if (response.ok) faceBox = (await response.json()).face_box
+        } catch (error) {}
+        faceBusy = false
+      }
+      if (running) setTimeout(watchFace, 120)
+    }
+    start.addEventListener("click", async () => {
+      start.disabled = true
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480 },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 },
+      })
+      video.srcObject = stream
+      const context = new AudioContext({ sampleRate: 48000 })
+      await context.resume()
+      audioRate = context.sampleRate
+      const source = context.createMediaStreamSource(stream)
+      const worklet = "class Capture extends AudioWorkletProcessor { process(inputs) { const channel = inputs[0] && inputs[0][0]; if (channel && channel.length) this.port.postMessage(channel.slice(0)); return true } } registerProcessor('capture', Capture)"
+      const workletUrl = URL.createObjectURL(new Blob([worklet], { type: "application/javascript" }))
+      await context.audioWorklet.addModule(workletUrl)
+      URL.revokeObjectURL(workletUrl)
+      const node = new AudioWorkletNode(context, "capture")
+      const keep = Math.round(audioRate * 0.6)
+      node.port.onmessage = event => {
+        const channel = event.data
+        for (let i = 0; i < channel.length; i += 1) pcm.push(channel[i])
+        if (pcm.length > keep) pcm.splice(0, pcm.length - keep)
+      }
+      source.connect(node)
+      node.connect(context.destination)
+      setInterval(() => {
+        if (video.readyState < 2) return
+        const side = Math.min(video.videoWidth, video.videoHeight)
+        const x = (video.videoWidth - side) / 2
+        const y = (video.videoHeight - side) / 2
+        grabCtx.drawImage(video, x, y, side, side, 0, 0, 336, 336)
+        frames.push(grab.toDataURL("image/jpeg", 0.7).split(",", 2)[1])
+        if (frames.length > 8) frames.shift()
+      }, 70)
+      running = true
+      status.textContent = head ? "Streaming the live signal." : "Streaming. Alignment updates from the live signal."
+      watchFace()
+      loop()
+    })
+    function weightLabel(payload) {
+      if (payload.fold) return "fold " + payload.fold
+      if (payload.weights) return payload.weights.replace(/\.pt$/, "").replace("_", " ")
+      return "saved weights"
+    }
+    function applyStatus(payload) {
+      head = payload.head
+      emotions = payload.emotions
+      const note = payload.head
+        ? "Using " + weightLabel(payload) + " weights."
+        : "Waiting for outputs/iemocap_folds/fold_4.pt"
+      document.getElementById("fold-note").textContent = note
+      if (!running) document.getElementById("headline").textContent = payload.head ? "Ready to predict" : "Waiting for fold 4"
+    }
+    function refreshStatus() {
+      fetch("/api/status").then(response => response.json()).then(applyStatus).catch(() => {})
+    }
+    refreshStatus()
+    setInterval(refreshStatus, 4000)
+    drawMeter()
+    drawFace()
+  </script>
+</body>
+</html>
